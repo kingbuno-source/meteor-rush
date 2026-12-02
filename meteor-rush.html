@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="icon" href="data:,">
+<title>Meteor Rush — pilot a starship, blast meteors, build a star-shard combo</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #050510; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: monospace, sans-serif; }
+  #wrap { position: relative; width: min(100vw, 106.67vh); aspect-ratio: 8 / 5; }
+  canvas { width: 100%; height: 100%; display: block; background: #070718; touch-action: none; }
+  #hint { position: absolute; left: 0; right: 0; bottom: -1.6em; text-align: center; color: #8a8ab0; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="hint">Arrows / WASD to fly &middot; Space to fire &middot; P to pause &middot; touch and drag on mobile</div>
+</div>
+<script>
+"use strict";
+/* Meteor Rush — pilot a starship, blast falling meteors, collect star shards
+   to build a combo multiplier, keep your shield up, survive 12 waves.
+   One file, canvas, keyboard + touch, WebAudio bleeps. */
+
+// ---------------------------------------------------------------- constants
+const W = 960, H = 600;
+const TOTAL_WAVES = 12;
+const COMBO_WINDOW = 3.0;          // seconds before the combo timer runs out
+const COMBO_MAX = 8;
+const SHARD_GOAL = 20;             // collect objective per wave
+const POWERUP_TYPES = ["rapid", "spread", "double", "slow", "shield"];
+const POWERUP_LABEL = {
+  rapid: "RAPID FIRE", spread: "SPREAD SHOT", double: "DOUBLE SCORE",
+  slow: "SLOW TIME", shield: "SHIELD +40",
+};
+const POWERUP_COLOR = {
+  rapid: "#ffcf3f", spread: "#ff7ad9", double: "#7dff9e",
+  slow: "#7dc4ff", shield: "#3fd2ff",
+};
+const METEOR_KIND = {
+  small:  { r: 14, hp: 1, score: 50,  speed: [150, 210], color: "#b9a58c" },
+  medium: { r: 24, hp: 3, score: 120, speed: [105, 150], color: "#a8876d" },
+  large:  { r: 38, hp: 6, score: 250, speed: [70, 105],  color: "#8f6b4d" },
+};
+const BEST_KEY = "meteor-rush-best";
+
+// ------------------------------------------------------------------- state
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get("autoplay") === "1";
+
+const S = {
+  mode: "start",            // start | playing | paused | over | win
+  time: 0,                  // seconds in the current run
+  score: 0,
+  best: 0,
+  wave: 1,
+  lives: 3,
+  shield: 100,
+  combo: 1,
+  comboTimer: 0,
+  comboShards: 0,           // shards collected inside the current combo window
+  stars: 0,                 // shards collected this wave
+  starsTotal: 0,
+  kills: 0,
+  destroyed: 0,             // meteors destroyed this wave
+  destroyGoal: 15,
+  spawnTimer: 0,
+  spawned: 0,
+  waveTotal: 15,            // meteors to spawn this wave
+  intermission: 0,
+  boss: null,               // the live Dreadnought, if any
+  bossSpawned: false,
+  shake: 0,
+  flash: 0,
+  ship: null,
+  bullets: [],
+  meteors: [],
+  shards: [],
+  powerups: [],
+  particles: [],
+  powerTimers: {},          // type -> seconds left
+  keys: {},
+  touch: null,              // {x, y} target while touching
+  starfield: [],
+  muted: false,
+};
+
+try { S.best = Number(localStorage.getItem(BEST_KEY) || 0) || 0; } catch (e) { S.best = 0; }
+
+function destroyGoalFor(wave) { return 14 + wave; }       // wave 1: 15, wave 12: 26
+function waveTotalFor(wave) { return 16 + wave * 2; }     // meteors spawned per wave
+function spawnIntervalFor(wave) { return Math.max(0.32, 0.95 - wave * 0.05); }
+
+function resetRun() {
+  S.mode = "playing";
+  S.time = 0; S.score = 0; S.wave = 1; S.lives = 3; S.shield = 100;
+  S.combo = 1; S.comboTimer = 0; S.comboShards = 0;
+  S.stars = 0; S.starsTotal = 0; S.kills = 0;
+  S.destroyed = 0; S.destroyGoal = destroyGoalFor(1);
+  S.spawnTimer = 0.4; S.spawned = 0; S.waveTotal = waveTotalFor(1);
+  S.intermission = 0; S.boss = null; S.bossSpawned = false;
+  S.shake = 0; S.flash = 0;
+  S.bullets = []; S.meteors = []; S.shards = []; S.powerups = [];
+  S.particles = []; S.powerTimers = {};
+  S.ship = {
+    x: W / 2, y: H - 90, vx: 0, vy: 0, r: 16,
+    fireTimer: 0, invuln: 0, tilt: 0,
+  };
+}
+
+// ------------------------------------------------------------- starfield
+for (let i = 0; i < 110; i++) {
+  S.starfield.push({
+    x: Math.random() * W, y: Math.random() * H,
+    s: Math.random() * 1.8 + 0.4, v: Math.random() * 22 + 6,
+    tw: Math.random() * Math.PI * 2,
+  });
+}
+
+// ------------------------------------------------------------------ audio
+let AC = null;
+function audio() {
+  if (AC) return AC;
+  try {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    AC = new Ctor();
+  } catch (e) { AC = null; }
+  return AC;
+}
+function beep(freq0, freq1, dur, type, vol) {
+  if (S.muted) return;
+  const ac = audio();
+  if (!ac) return;
+  try {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || "square";
+    o.frequency.setValueAtTime(freq0, ac.currentTime);
+    o.frequency.exponentialRampToValueAtTime(Math.max(1, freq1), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.05, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+    o.connect(g).connect(ac.destination);
+    o.start();
+    o.stop(ac.currentTime + dur + 0.02);
+  } catch (e) { /* audio is decoration; never break the game */ }
+}
+const sfxShoot  = () => beep(880, 320, 0.07, "square", 0.03);
+const sfxBoom   = () => beep(160, 40, 0.28, "sawtooth", 0.07);
+const sfxShard  = () => beep(1320, 1760, 0.09, "sine", 0.05);
+const sfxPower  = () => { beep(520, 780, 0.09, "sine", 0.05); setTimeout(() => beep(780, 1040, 0.1, "sine", 0.05), 70); };
+const sfxHit    = () => beep(220, 55, 0.22, "sawtooth", 0.08);
+const sfxWave   = () => { beep(440, 660, 0.12, "triangle", 0.05); setTimeout(() => beep(660, 880, 0.14, "triangle", 0.05), 110); };
+
+// ------------------------------------------------------------------ input
+const KEYMAP = {
+  ArrowLeft: "left", KeyA: "left", ArrowRight: "right", KeyD: "right",
+  ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down",
+  Space: "fire",
+};
+window.addEventListener("keydown", (e) => {
+  const k = KEYMAP[e.code];
+  if (k) { S.keys[k] = true; e.preventDefault(); }
+  if (e.code === "KeyP" || e.code === "Escape") togglePause();
+  if (e.code === "Enter" || e.code === "Space") {
+    if (S.mode === "start" || S.mode === "over" || S.mode === "win") startGame();
+  }
+  if (e.code === "KeyM") S.muted = !S.muted;
+});
+window.addEventListener("keyup", (e) => {
+  const k = KEYMAP[e.code];
+  if (k) S.keys[k] = false;
+});
+function canvasPos(t) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (t.clientX - r.left) * (W / r.width), y: (t.clientY - r.top) * (H / r.height) };
+}
+canvas.addEventListener("touchstart", (e) => {
+  e.preventDefault();
+  audio();
+  if (S.mode === "start" || S.mode === "over" || S.mode === "win") { startGame(); return; }
+  S.touch = canvasPos(e.touches[0]);
+}, { passive: false });
+canvas.addEventListener("touchmove", (e) => {
+  e.preventDefault();
+  S.touch = canvasPos(e.touches[0]);
+}, { passive: false });
+canvas.addEventListener("touchend", (e) => { e.preventDefault(); S.touch = null; }, { passive: false });
+canvas.addEventListener("mousedown", () => {
+  audio();
+  if (S.mode === "start" || S.mode === "over" || S.mode === "win") startGame();
+});
+
+function startGame() { resetRun(); sfxWave(); }
+function togglePause() {
+  if (S.mode === "playing") S.mode = "paused";
+  else if (S.mode === "paused") S.mode = "playing";
+}
+function saveBest() {
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem(BEST_KEY, String(S.best)); } catch (e) { /* ignore */ }
+  }
+}
+function gameOver(win) {
+  saveBest();
+  S.mode = win ? "win" : "over";
+}
+
+// ------------------------------------------------------------- spawning
+function rand(a, b) { return a + Math.random() * (b - a); }
+function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+function spawnMeteor(kind, x, y) {
+  const def = METEOR_KIND[kind];
+  const speed = rand(def.speed[0], def.speed[1]) * (S.powerTimers.slow ? 0.45 : 1);
+  S.meteors.push({
+    kind, x: x !== undefined ? x : rand(30, W - 30), y: y !== undefined ? y : -def.r - 10,
+    vx: rand(-28, 28), vy: speed, r: def.r, hp: def.hp, maxHp: def.hp,
+    rot: rand(0, Math.PI * 2), vr: rand(-1.2, 1.2),
+    seed: Math.random() * 1000, score: def.score, color: def.color,
+  });
+}
+function spawnWaveMeteor() {
+  // mix shifts to bigger rocks as waves climb
+  const roll = Math.random();
+  let kind = "small";
+  if (S.wave >= 5 && roll < 0.10) kind = "large";
+  else if (S.wave >= 2 && roll < 0.42) kind = "medium";
+  spawnMeteor(kind);
+  S.spawned++;
+}
+function spawnBoss() {
+  S.boss = {
+    kind: "boss", x: W / 2, y: -80, vx: 12, vy: 26, r: 70,
+    hp: 400, maxHp: 400, rot: 0, vr: 0.25, seed: 7.5,
+    score: 2000, color: "#7a4a8f",
+  };
+  S.meteors.push(S.boss);
+  S.bossSpawned = true;
+}
+function spawnShard(x, y, n) {
+  for (let i = 0; i < (n || 1); i++) {
+    S.shards.push({ x: x + rand(-14, 14), y: y + rand(-10, 10), vx: rand(-18, 18), vy: rand(42, 78), r: 8, spin: rand(0, Math.PI * 2) });
+  }
+}
+function spawnPowerup(x, y) {
+  const type = pick(POWERUP_TYPES);
+  S.powerups.push({ type, x, y, vx: 0, vy: 55, r: 13, spin: 0 });
+}
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = rand(speed * 0.3, speed);
+    S.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rand(0.3, 0.7), max: 0.7, color, r: rand(1.5, 3.5) });
+  }
+}
+
+// -------------------------------------------------------------- combat
+function fireBullet() {
+  const ship = S.ship;
+  const rapid = S.powerTimers.rapid ? 0.09 : 0.16;
+  if (ship.fireTimer > 0) return;
+  ship.fireTimer = rapid;
+  const spread = S.powerTimers.spread ? 2 : 0;
+  const angles = spread ? [-0.16, 0, 0.16] : [0];
+  for (const a of angles) {
+    S.bullets.push({
+      x: ship.x, y: ship.y - 20, vx: Math.sin(a) * 420, vy: -Math.cos(a) * 520,
+      r: 4, dmg: 1,
+    });
+  }
+  sfxShoot();
+}
+function damageMeteor(m, dmg) {
+  m.hp -= dmg;
+  burst(m.x, m.y, "#ffd27d", 3, 90);
+  if (m.hp <= 0) killMeteor(m);
+}
+function killMeteor(m) {
+  m.dead = true;
+  const mult = S.combo * (S.powerTimers.double ? 2 : 1);
+  S.score += m.score * mult;
+  S.kills++;
+  S.destroyed++;
+  burst(m.x, m.y, m.color, m.kind === "boss" ? 46 : 14, m.kind === "boss" ? 260 : 170);
+  sfxBoom();
+  S.shake = Math.max(S.shake, m.kind === "boss" ? 9 : 4);
+  // shards: small 1, medium 2, large 3, boss 12
+  spawnShard(m.x, m.y, m.kind === "small" ? 1 : m.kind === "medium" ? 2 : m.kind === "large" ? 3 : 12);
+  if (m.kind === "boss") {
+    spawnPowerup(m.x - 40, m.y);
+    spawnPowerup(m.x + 40, m.y);
+    S.boss = null;
+  } else if (Math.random() < 0.08) {
+    spawnPowerup(m.x, m.y);
+  }
+}
+function collectShard(sh) {
+  sh.dead = true;
+  S.stars++; S.starsTotal++;
+  S.comboShards++;
+  S.comboTimer = COMBO_WINDOW;
+  // every 5 shards inside the window raises the multiplier, capped at x8
+  S.combo = Math.min(COMBO_MAX, 1 + Math.floor(S.comboShards / 5));
+  S.score += 10 * S.combo;
+  sfxShard();
+  if (S.stars === SHARD_GOAL) { S.score += 500; S.shield = Math.min(100, S.shield + 20); }
+}
+function applyPowerup(p) {
+  p.dead = true;
+  sfxPower();
+  if (p.type === "shield") { S.shield = Math.min(100, S.shield + 40); return; }
+  const dur = { rapid: 8, spread: 10, double: 10, slow: 6 }[p.type];
+  S.powerTimers[p.type] = dur;
+}
+function hitShip(m) {
+  const ship = S.ship;
+  if (ship.invuln > 0) return;
+  const dmg = m.kind === "small" ? 25 : m.kind === "medium" ? 35 : m.kind === "boss" ? 40 : 50;
+  S.shield -= dmg;
+  S.flash = 0.5;
+  S.shake = Math.max(S.shake, 8);
+  sfxHit();
+  burst(ship.x, ship.y, "#ff5a5a", 18, 220);
+  if (m.kind !== "boss") { m.dead = true; burst(m.x, m.y, m.color, 10, 140); }
+  if (S.shield <= 0) {
+    S.lives--;
+    S.shield = 100;
+    S.combo = 1; S.comboShards = 0; S.comboTimer = 0;
+    ship.invuln = 2.5;
+    burst(ship.x, ship.y, "#ff9d3f", 30, 300);
+    if (S.lives <= 0) { gameOver(false); return; }
+  } else {
+    ship.invuln = 1.2;
+  }
+}
+
+// -------------------------------------------------------------- autopilot
+// Drives the ship when ?autoplay=1: sit under the lowest rock above and
+// keep firing, dodge only when a rock is about to land on the ship, and
+// sweep up nearby shards on the way. Used by the playtest, not by players.
+function autopilot(dt) {
+  const ship = S.ship;
+  if (!ship) return;
+  let tx = ship.x;
+  // a rock that will hit the ship imminently: sidestep it
+  let threat = null, threatT = 1e9;
+  for (const m of S.meteors) {
+    if (m.y < ship.y && Math.abs(m.x - ship.x) < 46) {
+      const t = (ship.y - m.y) / Math.max(30, m.vy);
+      if (t < threatT) { threatT = t; threat = m; }
+    }
+  }
+  // the lowest rock above the ship: the best target
+  let target = null;
+  for (const m of S.meteors) {
+    if (m.y < ship.y - 40 && (!target || m.y > target.y)) target = m;
+  }
+  // a shard close by is worth a small detour
+  let nearShard = null;
+  for (const sh of S.shards) {
+    if (Math.abs(sh.x - ship.x) < 70 && sh.y > ship.y - 160 && sh.y < ship.y + 40) {
+      nearShard = sh;
+      break;
+    }
+  }
+  if (threat && threatT < 0.7) {
+    tx = threat.x < ship.x ? ship.x + 150 : ship.x - 150;
+  } else if (nearShard) {
+    tx = nearShard.x;
+  } else if (target) {
+    tx = target.x;
+  }
+  tx = Math.max(30, Math.min(W - 30, tx));
+  const dx = tx - ship.x;
+  ship.vx = Math.max(-520, Math.min(520, dx * 7));
+  ship.x += ship.vx * dt;
+  S.keys.fire = true;
+}
+
+// --------------------------------------------------------------- update
+function startWave(n) {
+  S.wave = n;
+  S.destroyed = 0; S.stars = 0; S.destroyGoal = destroyGoalFor(n);
+  S.spawned = 0; S.waveTotal = waveTotalFor(n);
+  S.spawnTimer = 0.5; S.intermission = 0; S.clearing = false;
+  S.bossSpawned = false;
+  S.meteors = []; S.shards = []; S.powerups = [];
+  if (n % 5 === 0) spawnBoss();
+  sfxWave();
+}
+
+function update(dt) {
+  // starfield always drifts, even on the title screen
+  for (const st of S.starfield) {
+    st.y += st.v * dt;
+    st.tw += dt * 2;
+    if (st.y > H + 2) { st.y = -2; st.x = Math.random() * W; }
+  }
+  if (S.mode !== "playing") return;
+  S.time += dt;
+
+  // combo timer
+  if (S.comboTimer > 0) {
+    S.comboTimer -= dt;
+    if (S.comboTimer <= 0) { S.combo = 1; S.comboShards = 0; S.comboTimer = 0; }
+  }
+  for (const t of Object.keys(S.powerTimers)) {
+    S.powerTimers[t] -= dt;
+    if (S.powerTimers[t] <= 0) delete S.powerTimers[t];
+  }
+
+  const ship = S.ship;
+  if (ship) {
+    if (ship.invuln > 0) ship.invuln -= dt;
+    if (ship.fireTimer > 0) ship.fireTimer -= dt;
+    if (AUTOPLAY) {
+      autopilot(dt);
+    } else if (S.touch) {
+      const dx = S.touch.x - ship.x, dy = S.touch.y - ship.y;
+      ship.vx = Math.max(-520, Math.min(520, dx * 8));
+      ship.vy = Math.max(-520, Math.min(520, dy * 8));
+      ship.x += ship.vx * dt;
+      ship.y += ship.vy * dt;
+      S.keys.fire = true;
+    } else {
+      const ax = (S.keys.right ? 1 : 0) - (S.keys.left ? 1 : 0);
+      const ay = (S.keys.down ? 1 : 0) - (S.keys.up ? 1 : 0);
+      ship.vx += ax * 2600 * dt;
+      ship.vy += ay * 2600 * dt;
+      ship.vx *= Math.pow(0.0015, dt); // snappy drag
+      ship.vy *= Math.pow(0.0015, dt);
+      ship.x += ship.vx * dt;
+      ship.y += ship.vy * dt;
+    }
+    ship.x = Math.max(20, Math.min(W - 20, ship.x));
+    ship.y = Math.max(H * 0.35, Math.min(H - 24, ship.y));
+    ship.tilt = Math.max(-0.3, Math.min(0.3, ship.vx * 0.0006));
+    if (S.keys.fire) fireBullet();
+  }
+
+  // waves and spawning
+  if (S.intermission > 0) {
+    S.intermission -= dt;
+    if (S.intermission <= 0) {
+      if (S.wave >= TOTAL_WAVES) { gameOver(true); return; }
+      startWave(S.wave + 1);
+    }
+  } else if (!S.clearing) {
+    S.spawnTimer -= dt;
+    if (S.spawnTimer <= 0 && (S.spawned < S.waveTotal || S.destroyed < S.destroyGoal)) {
+      spawnWaveMeteor();
+      S.spawnTimer = spawnIntervalFor(S.wave) * rand(0.7, 1.3);
+    }
+    if (S.destroyed >= S.destroyGoal && !S.boss) {
+      S.clearing = true;
+      S.intermission = 2.0;
+      S.score += 250 * S.wave; // wave-clear bonus
+      sfxWave();
+    }
+  }
+
+  // bullets (+ aim assist: steer toward the nearest rock ahead)
+  for (const b of S.bullets) {
+    let target = null, bestD = 130;
+    for (const m of S.meteors) {
+      if (m.y < b.y && Math.abs(m.x - b.x) < bestD && b.y - m.y < 420) {
+        const d = Math.abs(m.x - b.x) + (b.y - m.y) * 0.2;
+        if (d < bestD + 200) { target = m; bestD = Math.abs(m.x - b.x); }
+      }
+    }
+    if (target) {
+      const want = (target.x - b.x) * 2.2;
+      b.vx += Math.max(-260, Math.min(260, want - b.vx)) * dt * 6;
+    }
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    if (b.y < -12 || b.x < -12 || b.x > W + 12) b.dead = true;
+  }
+
+  // meteors
+  for (const m of S.meteors) {
+    m.x += m.vx * dt;
+    m.y += m.vy * dt;
+    m.rot += m.vr * dt;
+    if (m.kind === "boss") {
+      m.x += Math.sin(S.time * 0.9) * 22 * dt;
+      m.x = Math.max(90, Math.min(W - 90, m.x));
+    }
+    if (m.x < m.r * 0.4) { m.x = m.r * 0.4; m.vx = Math.abs(m.vx); }
+    if (m.x > W - m.r * 0.4) { m.x = W - m.r * 0.4; m.vx = -Math.abs(m.vx); }
+    if (m.y > H + m.r + 20) m.dead = true;
+  }
+
+  // shards and power-ups drift down
+  for (const sh of S.shards) {
+    sh.x += sh.vx * dt; sh.y += sh.vy * dt; sh.spin += dt * 3;
+    if (sh.y > H + 14) sh.dead = true;
+  }
+  for (const p of S.powerups) {
+    p.y += p.vy * dt; p.spin += dt * 2;
+    if (p.y > H + 16) p.dead = true;
+  }
+
+  // particles
+  for (const pt of S.particles) {
+    pt.x += pt.vx * dt; pt.y += pt.vy * dt;
+    pt.vx *= Math.pow(0.2, dt); pt.vy *= Math.pow(0.2, dt);
+    pt.life -= dt;
+    if (pt.life <= 0) pt.dead = true;
+  }
+  if (S.particles.length > 420) S.particles.splice(0, S.particles.length - 420);
+
+  // ---- collisions: bullets vs meteors
+  for (const b of S.bullets) {
+    if (b.dead) continue;
+    for (const m of S.meteors) {
+      if (m.dead) continue;
+      const dx = b.x - m.x, dy = b.y - m.y, rr = b.r + m.r;
+      if (dx * dx + dy * dy < rr * rr) { b.dead = true; damageMeteor(m, b.dmg); break; }
+    }
+  }
+  // ---- collisions: ship vs meteors / shards / power-ups
+  if (ship && ship.invuln <= 0) {
+    for (const m of S.meteors) {
+      if (m.dead) continue;
+      const dx = ship.x - m.x, dy = ship.y - m.y, rr = ship.r + m.r - 4;
+      if (dx * dx + dy * dy < rr * rr) { hitShip(m); if (S.mode !== "playing") return; break; }
+    }
+  }
+  if (ship && S.mode === "playing") {
+    for (const sh of S.shards) {
+      if (sh.dead) continue;
+      const dx = ship.x - sh.x, dy = ship.y - sh.y;
+      if (dx * dx + dy * dy < 30 * 30) collectShard(sh);
+    }
+    for (const p of S.powerups) {
+      if (p.dead) continue;
+      const dx = ship.x - p.x, dy = ship.y - p.y;
+      if (dx * dx + dy * dy < 30 * 30) applyPowerup(p);
+    }
+  }
+
+  // sweep the dead
+  const alive = (a) => a.filter((e) => !e.dead);
+  S.bullets = alive(S.bullets);
+  S.meteors = alive(S.meteors);
+  S.shards = alive(S.shards);
+  S.powerups = alive(S.powerups);
+  S.particles = alive(S.particles);
+
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 22);
+  if (S.flash > 0) S.flash = Math.max(0, S.flash - dt * 1.6);
+}
+
+// --------------------------------------------------------------- render
+function fmtTime(t) {
+  const m = Math.floor(t / 60), s = Math.floor(t % 60);
+  return m + ":" + (s < 10 ? "0" : "") + s;
+}
+function pad(n, w) { return String(n).padStart(w, "0"); }
+
+function drawMeteor(m) {
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.rotate(m.rot);
+  // cratered rock
+  ctx.fillStyle = m.color;
+  ctx.beginPath();
+  for (let i = 0; i <= 10; i++) {
+    const a = (i / 10) * Math.PI * 2;
+    const rr = m.r * (0.86 + 0.14 * Math.sin(m.seed + i * 2.7));
+    const px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  for (let i = 0; i < 3; i++) {
+    const a = m.seed + i * 2.1;
+    ctx.beginPath();
+    ctx.arc(Math.cos(a) * m.r * 0.42, Math.sin(a) * m.r * 0.42, m.r * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+  // HP number on medium / large / boss
+  if (m.kind !== "small") {
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold " + (m.kind === "boss" ? 22 : 13) + "px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(m.hp), m.x, m.y);
+  }
+  if (m.kind === "boss") {
+    const bw = 150;
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(m.x - bw / 2, m.y - m.r - 26, bw, 10);
+    ctx.fillStyle = m.hp > 200 ? "#7dff9e" : m.hp > 100 ? "#ffcf3f" : "#ff5a5a";
+    ctx.fillRect(m.x - bw / 2 + 1, m.y - m.r - 25, (bw - 2) * Math.max(0, m.hp / m.maxHp), 8);
+    ctx.fillStyle = "#ff9ff0";
+    ctx.font = "bold 12px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("DREADNOUGHT  " + m.hp + " HP", m.x, m.y - m.r - 34);
+  }
+}
+
+function drawShip() {
+  const ship = S.ship;
+  if (!ship) return;
+  if (ship.invuln > 0 && Math.floor(S.time * 12) % 2 === 0) return; // blink
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.rotate(ship.tilt);
+  // engine flame
+  const fl = 12 + Math.random() * 10;
+  ctx.fillStyle = "#ff9d3f";
+  ctx.beginPath();
+  ctx.moveTo(-6, 12); ctx.lineTo(0, 12 + fl); ctx.lineTo(6, 12); ctx.closePath();
+  ctx.fill();
+  // hull
+  ctx.fillStyle = "#3fd2ff";
+  ctx.beginPath();
+  ctx.moveTo(0, -20); ctx.lineTo(15, 12); ctx.lineTo(6, 7); ctx.lineTo(-6, 7); ctx.lineTo(-15, 12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#eafcff";
+  ctx.beginPath();
+  ctx.arc(0, -6, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function bar(x, y, w, h, frac, color, bg) {
+  ctx.fillStyle = bg || "rgba(255,255,255,0.18)";
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w * Math.max(0, Math.min(1, frac)), h);
+}
+
+function drawHUD() {
+  // top strip
+  ctx.fillStyle = "rgba(2,2,16,0.55)";
+  ctx.fillRect(0, 0, W, 56);
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 15px monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("SCORE " + pad(S.score, 6), 12, 22);
+  ctx.fillStyle = "#9a9ac2";
+  ctx.font = "13px monospace";
+  ctx.fillText("BEST " + pad(S.best, 6), 12, 42);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 15px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("WAVE " + S.wave + "/" + TOTAL_WAVES, W / 2 - 70, 22);
+  ctx.fillStyle = "#9a9ac2";
+  ctx.font = "13px monospace";
+  ctx.fillText("TIME " + fmtTime(S.time), W / 2 - 70, 42);
+  ctx.fillStyle = "#ff5a7a";
+  ctx.font = "bold 15px monospace";
+  ctx.textAlign = "right";
+  ctx.fillText("♥".repeat(Math.max(0, S.lives)) + " LIVES " + S.lives, W - 12, 22);
+  // shield bar
+  ctx.fillStyle = "#9a9ac2";
+  ctx.font = "13px monospace";
+  ctx.textAlign = "right";
+  ctx.fillText("SHIELD " + Math.max(0, Math.round(S.shield)) + "%", W - 12, 42);
+  bar(W - 152, 48, 140, 6, S.shield / 100, S.shield > 50 ? "#7dff9e" : S.shield > 25 ? "#ffcf3f" : "#ff5a5a");
+
+  // combo + stars + kills row
+  ctx.textAlign = "left";
+  ctx.fillStyle = S.combo > 1 ? "#ffcf3f" : "#9a9ac2";
+  ctx.font = "bold 15px monospace";
+  ctx.fillText("COMBO x" + S.combo, 12, 76);
+  bar(108, 66, 90, 8, S.comboTimer / COMBO_WINDOW, "#ffcf3f");
+  ctx.fillStyle = "#fff";
+  ctx.font = "13px monospace";
+  ctx.fillText("STARS " + S.starsTotal + "   KILLS " + S.kills, 214, 76);
+
+  // objective panel (left)
+  ctx.fillStyle = "rgba(2,2,16,0.55)";
+  ctx.fillRect(12, 92, 188, 74);
+  ctx.fillStyle = "#9a9ac2";
+  ctx.font = "bold 12px monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("OBJECTIVES", 22, 110);
+  ctx.fillStyle = "#fff";
+  ctx.font = "13px monospace";
+  ctx.fillText("DESTROY " + S.destroyed + "/" + S.destroyGoal, 22, 130);
+  bar(22, 136, 168, 7, S.destroyed / S.destroyGoal, "#7dc4ff");
+  ctx.fillText("COLLECT " + S.stars + "/" + SHARD_GOAL, 22, 156);
+  bar(22, 160, 168, 7, S.stars / SHARD_GOAL, "#ffe14d");
+
+  // active power-up timers (top right, under the shield bar)
+  let py = 66;
+  ctx.textAlign = "right";
+  for (const t of Object.keys(S.powerTimers)) {
+    ctx.fillStyle = POWERUP_COLOR[t];
+    ctx.font = "bold 12px monospace";
+    ctx.fillText(POWERUP_LABEL[t] + " " + Math.ceil(S.powerTimers[t]) + "s", W - 12, py);
+    py += 16;
+  }
+  ctx.textAlign = "left";
+}
+
+function drawOverlay(title, lines, accent) {
+  ctx.fillStyle = "rgba(3,3,18,0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = accent || "#3fd2ff";
+  ctx.font = "bold 44px monospace";
+  ctx.fillText(title, W / 2, H / 2 - 92);
+  ctx.fillStyle = "#fff";
+  ctx.font = "15px monospace";
+  let y = H / 2 - 48;
+  for (const line of lines) { ctx.fillText(line, W / 2, y); y += 26; }
+}
+
+function draw() {
+  ctx.save();
+  if (S.shake > 0) ctx.translate(rand(-S.shake, S.shake) * 0.5, rand(-S.shake, S.shake) * 0.5);
+  // background
+  ctx.fillStyle = "#070718";
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+  const neb1 = ctx.createRadialGradient(180, 110, 10, 180, 110, 420);
+  neb1.addColorStop(0, "rgba(122,74,143,0.30)");
+  neb1.addColorStop(1, "rgba(122,74,143,0)");
+  ctx.fillStyle = neb1;
+  ctx.fillRect(0, 0, W, H);
+  const neb2 = ctx.createRadialGradient(820, 520, 10, 820, 520, 460);
+  neb2.addColorStop(0, "rgba(40,110,140,0.28)");
+  neb2.addColorStop(1, "rgba(40,110,140,0)");
+  ctx.fillStyle = neb2;
+  ctx.fillRect(0, 0, W, H);
+  for (const st of S.starfield) {
+    ctx.globalAlpha = 0.35 + 0.55 * Math.abs(Math.sin(st.tw));
+    ctx.fillStyle = "#cfd6ff";
+    ctx.fillRect(st.x, st.y, st.s, st.s);
+  }
+  ctx.globalAlpha = 1;
+
+  // shards
+  for (const sh of S.shards) {
+    ctx.save();
+    ctx.translate(sh.x, sh.y);
+    ctx.rotate(sh.spin);
+    ctx.fillStyle = "#ffe14d";
+    ctx.beginPath();
+    ctx.moveTo(0, -9); ctx.lineTo(2.6, -2.6); ctx.lineTo(9, 0); ctx.lineTo(2.6, 2.6);
+    ctx.lineTo(0, 9); ctx.lineTo(-2.6, 2.6); ctx.lineTo(-9, 0); ctx.lineTo(-2.6, -2.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+  // power-ups
+  for (const p of S.powerups) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(Math.sin(p.spin) * 0.25);
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.beginPath(); ctx.arc(0, 0, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = POWERUP_COLOR[p.type];
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = POWERUP_COLOR[p.type];
+    ctx.font = "bold 13px monospace";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText({ rapid: "R", spread: "S", double: "2", slow: "T", shield: "+" }[p.type], 0, 1);
+    ctx.restore();
+  }
+  ctx.textBaseline = "alphabetic";
+
+  for (const m of S.meteors) drawMeteor(m);
+  for (const b of S.bullets) {
+    ctx.fillStyle = "#7df3ff";
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(125,243,255,0.4)";
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r + 3, 0, Math.PI * 2); ctx.fill();
+  }
+  drawShip();
+  for (const pt of S.particles) {
+    ctx.globalAlpha = Math.max(0, pt.life / pt.max);
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  if (S.mode === "playing" || S.mode === "paused") drawHUD();
+  if (S.flash > 0) {
+    ctx.fillStyle = "rgba(255,40,40," + (S.flash * 0.22).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (S.mode === "start") {
+    drawOverlay("METEOR RUSH", [
+      "Pilot a starship. Blast falling meteors.",
+      "Collect star shards to build a combo up to x8.",
+      "Keep your shield up. Survive all 12 waves.",
+      "A Dreadnought (400 HP) guards every 5th wave.",
+      "",
+      "Arrows / WASD to fly  -  Space to fire  -  P to pause",
+      "Touch and drag on mobile. M mutes the sound.",
+      "",
+      "BEST SCORE  " + pad(S.best, 6),
+      "",
+      AUTOPLAY ? "AUTOPLAY DEMO RUNNING" : "CLICK, TAP OR PRESS ENTER TO LAUNCH",
+    ]);
+  } else if (S.mode === "paused") {
+    drawOverlay("PAUSED", ["Press P to resume."]);
+  } else if (S.mode === "over") {
+    drawOverlay("GAME OVER", [
+      "SCORE  " + pad(S.score, 6) + "    BEST  " + pad(S.best, 6),
+      "WAVE REACHED  " + S.wave + "/" + TOTAL_WAVES,
+      "KILLS  " + S.kills + "    STARS  " + S.starsTotal,
+      "SURVIVED  " + fmtTime(S.time),
+      "",
+      "PRESS ENTER OR TAP TO FLY AGAIN",
+    ], "#ff5a7a");
+  } else if (S.mode === "win") {
+    drawOverlay("SECTOR CLEARED!", [
+      "All 12 waves survived. The belt is yours.",
+      "SCORE  " + pad(S.score, 6) + "    BEST  " + pad(S.best, 6),
+      "KILLS  " + S.kills + "    STARS  " + S.starsTotal,
+      "TIME  " + fmtTime(S.time),
+      "",
+      "PRESS ENTER OR TAP TO PLAY AGAIN",
+    ], "#7dff9e");
+  }
+  ctx.restore();
+}
+
+// ------------------------------------------------------------------ loop
+let lastNow = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000));
+  lastNow = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+if (AUTOPLAY) startGame();
+
+// playtest hook: lets a headless probe read the live state
+window.__meteorRush = S;
+</script>
+</body>
+</html>
